@@ -101,8 +101,9 @@ npm run build
 ## Production Deployment Notes
 
 1. Set `NODE_ENV=production`, a strong `JWT_SECRET`, and `CLIENT_URL` to your HTTPS frontend origin (comma-separated if multiple origins).
-2. Mount persistent volume storage for `backend/uploads/` (or set `UPLOADS_DIR` to your mounted volume path) so private `originals/`, `working/`, `submitted/`, and `revisions/` PDFs persist across container restarts. Never expose uploads as a public static directory; all PDF access flows through `GET /api/documents/:id/pdf` with JWT + role/ownership verification.
-3. **Deploying Frontend on Vercel (Hybrid Setup)**:
-   - Deploy `frontend/` on Vercel (Root Directory: `frontend`, Framework: `Vite`, Build Command: `npm run build`, Output Directory: `dist`). `frontend/vercel.json` includes the SPA fallback rewrite.
-   - Set `VITE_API_BASE_URL=https://<your-backend-domain>/api` in Vercel Environment Variables.
-   - Host `backend/` on a persistent Node service (e.g., Render, Railway, Fly.io, or VPS) with MongoDB Atlas and persistent disk storage.
+2. **PDF Storage Driver (`STORAGE_DRIVER`)**:
+   - **`local`** (default outside Vercel): Stores PDFs privately in `backend/uploads/` (or `UPLOADS_DIR` on a mounted persistent volume). Never expose uploads as a public static directory; all PDF access flows through `GET /api/documents/:id/pdf` with JWT + role/ownership verification.
+   - **`gridfs`** (auto-selected on Vercel when `VERCEL` is set, or via `STORAGE_DRIVER=gridfs`): Stores PDFs in MongoDB GridFS (`pdfFiles` bucket) using your existing `MONGODB_URI`, so no writable disk is required. Note that Vercel Serverless Functions impose a ~4.5 MB request/response payload limit.
+3. **Deploying on Vercel**:
+   - **Frontend (`frontend/`)**: Root Directory `frontend`, Framework `Vite`, Build Command `npm run build`, Output Directory `dist`, and `VITE_API_BASE_URL=https://<your-backend-domain>/api`. `frontend/vercel.json` handles React Router SPA rewrites.
+   - **Backend (`backend/`)**: Root Directory `backend`, Framework `Express`. Set `MONGODB_URI` (with MongoDB Atlas Network Access allowing Vercel IPs), `JWT_SECRET`, `CLIENT_URL`, and `AUTO_SEED_ADMIN=true` for initial seeding (disable after first login). For PDFs larger than 4.5 MB, host `backend/` on a persistent Node service (Render, Railway, Fly.io, or VPS) with `STORAGE_DRIVER=local` and a mounted disk.

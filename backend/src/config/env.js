@@ -13,6 +13,9 @@ const parsePositiveInt = (val, fallback) => {
   return Number.isFinite(num) && num > 0 ? num : fallback;
 };
 
+const rawStorageDriver = String(process.env.STORAGE_DRIVER || '').trim().toLowerCase();
+const defaultStorageDriver = process.env.VERCEL ? 'gridfs' : 'local';
+
 export const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: parsePositiveInt(process.env.PORT, 5000),
@@ -27,6 +30,7 @@ export const env = {
   adminSeedEmail: process.env.ADMIN_SEED_EMAIL || 'admin@docvault.local',
   adminSeedPassword: process.env.ADMIN_SEED_PASSWORD || '',
   staffSeedPassword: process.env.STAFF_SEED_PASSWORD || '',
+  storageDriver: rawStorageDriver || defaultStorageDriver,
   backendRoot,
   uploadsRoot: process.env.UPLOADS_DIR
     ? path.resolve(process.env.UPLOADS_DIR)
@@ -37,6 +41,9 @@ export function validateEnv() {
   const missing = [];
   if (!env.mongodbUri) missing.push('MONGODB_URI');
   if (!env.jwtSecret || env.jwtSecret.length < 32) missing.push('JWT_SECRET (>= 32 chars)');
+  if (!['local', 'gridfs'].includes(env.storageDriver)) {
+    missing.push('STORAGE_DRIVER (must be "local" or "gridfs")');
+  }
   if (missing.length > 0) {
     throw new Error(`Missing or invalid required environment variables: ${missing.join(', ')}`);
   }

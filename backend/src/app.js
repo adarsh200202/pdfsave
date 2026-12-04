@@ -3,6 +3,7 @@ import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
 import morgan from 'morgan';
+import { connectDB } from './config/db.js';
 import { env } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middleware/errorMiddleware.js';
 import adminDocumentRoutes from './routes/adminDocumentRoutes.js';
@@ -11,6 +12,9 @@ import authRoutes from './routes/authRoutes.js';
 import documentRoutes from './routes/documentRoutes.js';
 import reportRoutes from './routes/reportRoutes.js';
 import staffRoutes from './routes/staffRoutes.js';
+import { asyncHandler } from './utils/asyncHandler.js';
+import { ensureUploadDirectories } from './utils/fileStorage.js';
+import { ensureInitialSeed } from './utils/seedAdmin.js';
 
 const app = express();
 
@@ -49,6 +53,16 @@ app.get('/api/health', (_req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// Ensure MongoDB connection, storage setup, and optional initial seeding for serverless invocations
+const ensureRuntimeReady = asyncHandler(async (_req, _res, next) => {
+  await connectDB();
+  await ensureUploadDirectories();
+  await ensureInitialSeed();
+  next();
+});
+
+app.use('/api', ensureRuntimeReady);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/admin/staff', adminStaffRoutes);
