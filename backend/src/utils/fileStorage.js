@@ -76,28 +76,99 @@ export function computeSha256(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+async function tryReadGridFsFile(key) {
+  const bucket = await getGridFsBucket();
+  const files = await bucket
+    .find({ filename: key })
+    .sort({ uploadDate: -1 })
+    .limit(1)
+    .toArray();
+
+  if (!files.length) {
+    return null;
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    const downloadStream = bucket.openDownloadStream(files[0]._id);
+    downloadStream.on('data', (chunk) => chunks.push(chunk));
+    downloadStream.on('error', (err) => {
+      if (isGridFsNotFoundError(err)) {
+        resolve(null);
+      } else {
+        reject(err);
+      }
+    });
+    downloadStream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+async function tryReadLocalFile(relativePath) {
+  const fullPath = resolvePrivateUploadPath(relativePath);
+  try {
+    return await fs.readFile(fullPath);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Store a private PDF buffer in MongoDB GridFS under normalized relativePath.
+ */
+export async function writeGridFsFile(relativePath, dataBuffer) {
+  const key = normalizeStorageKey(relativePath);
+  const bucket = await getGridFsBucket();
+
+  const uploadedId = await new Promise((resolve, reject) => {
+    const uploadStream = bucket.openUploadStream(key, {
+      metadata: { key, contentType: 'application/pdf' },
+    });
+    uploadStream.on('error', reject);
+    uploadStream.on('finish', () => resolve(uploadStream.id));
+    uploadStream.end(dataBuffer);
+  });
+
+  const staleFiles = await bucket.find({ filename: key, _id: { $ne: uploadedId } }).toArray();
+  if (staleFiles.length > 0) {
+    await deleteGridFsDocs(bucket, staleFiles);
+  }
+  return relativePath;
+}
+
+/**
+ * Read a private PDF buffer directly from MongoDB GridFS, or throw 404 if missing.
+ */
+export async function readGridFsFile(relativePath) {
+  const key = normalizeStorageKey(relativePath);
+  const buffer = await tryReadGridFsFile(key);
+  if (!buffer) {
+    throw new ApiError(404, 'Stored PDF file not found on server');
+  }
+  return buffer;
+}
+
+/**
+ * Delete a stored PDF from MongoDB GridFS if present.
+ */
+export async function deleteGridFsFileIfExists(relativePath) {
+  if (!relativePath) return;
+  const key = normalizeStorageKey(relativePath);
+  const bucket = await getGridFsBucket();
+  const files = await bucket.find({ filename: key }).toArray();
+  if (files.length > 0) {
+    await deleteGridFsDocs(bucket, files);
+  }
+}
+
 /**
  * Store a private PDF buffer under relativePath using either MongoDB GridFS or local disk.
  */
 export async function writePrivateFile(relativePath, dataBuffer) {
   if (isGridFsDriver()) {
-    const key = normalizeStorageKey(relativePath);
-    const bucket = await getGridFsBucket();
-
-    const uploadedId = await new Promise((resolve, reject) => {
-      const uploadStream = bucket.openUploadStream(key, {
-        metadata: { key, contentType: 'application/pdf' },
-      });
-      uploadStream.on('error', reject);
-      uploadStream.on('finish', () => resolve(uploadStream.id));
-      uploadStream.end(dataBuffer);
-    });
-
-    const staleFiles = await bucket.find({ filename: key, _id: { $ne: uploadedId } }).toArray();
-    if (staleFiles.length > 0) {
-      await deleteGridFsDocs(bucket, staleFiles);
-    }
-    return relativePath;
+    return writeGridFsFile(relativePath, dataBuffer);
   }
 
   await ensureUploadDirectories();
@@ -108,46 +179,37 @@ export async function writePrivateFile(relativePath, dataBuffer) {
 }
 
 /**
- * Read a private PDF buffer from relativePath using either MongoDB GridFS or local disk.
+ * Read a private PDF buffer from relativePath using the active driver, with cross-driver read fallback.
  */
 export async function readPrivateFile(relativePath) {
+  const key = normalizeStorageKey(relativePath);
+
   if (isGridFsDriver()) {
-    const key = normalizeStorageKey(relativePath);
-    const bucket = await getGridFsBucket();
-    const files = await bucket
-      .find({ filename: key })
-      .sort({ uploadDate: -1 })
-      .limit(1)
-      .toArray();
-
-    if (!files.length) {
-      throw new ApiError(404, 'Stored PDF file not found on server');
+    const gridBuffer = await tryReadGridFsFile(key);
+    if (gridBuffer) {
+      return gridBuffer;
     }
-
-    return new Promise((resolve, reject) => {
-      const chunks = [];
-      const downloadStream = bucket.openDownloadStream(files[0]._id);
-      downloadStream.on('data', (chunk) => chunks.push(chunk));
-      downloadStream.on('error', (err) => {
-        if (isGridFsNotFoundError(err)) {
-          reject(new ApiError(404, 'Stored PDF file not found on server'));
-        } else {
-          reject(err);
-        }
-      });
-      downloadStream.on('end', () => resolve(Buffer.concat(chunks)));
-    });
+    const localFallback = await tryReadLocalFile(key);
+    if (localFallback) {
+      return localFallback;
+    }
+    throw new ApiError(404, 'Stored PDF file not found on server');
   }
 
-  const fullPath = resolvePrivateUploadPath(relativePath);
-  try {
-    return await fs.readFile(fullPath);
-  } catch (err) {
-    if (err.code === 'ENOENT') {
-      throw new ApiError(404, 'Stored PDF file not found on server');
-    }
-    throw err;
+  const localBuffer = await tryReadLocalFile(key);
+  if (localBuffer) {
+    return localBuffer;
   }
+
+  // Fallback to GridFS when running locally against a shared MongoDB database
+  if (mongoose.connection.readyState === 1) {
+    const gridFallback = await tryReadGridFsFile(key);
+    if (gridFallback) {
+      return gridFallback;
+    }
+  }
+
+  throw new ApiError(404, 'Stored PDF file not found on server');
 }
 
 export async function copyPrivateFile(sourceRelativePath, targetRelativePath) {
@@ -163,12 +225,7 @@ export async function deletePrivateFileIfExists(relativePath) {
   if (!relativePath) return;
 
   if (isGridFsDriver()) {
-    const key = normalizeStorageKey(relativePath);
-    const bucket = await getGridFsBucket();
-    const files = await bucket.find({ filename: key }).toArray();
-    if (files.length > 0) {
-      await deleteGridFsDocs(bucket, files);
-    }
+    await deleteGridFsFileIfExists(relativePath);
     return;
   }
 

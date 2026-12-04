@@ -32,8 +32,23 @@ api.interceptors.response.use(
   }
 );
 
+function decodeBinaryErrorMessage(data) {
+  if (!data) return null;
+  try {
+    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const text = new TextDecoder().decode(bytes);
+      return JSON.parse(text)?.message || null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function getErrorMessage(error, fallback = 'An unexpected error occurred.') {
-  return error?.response?.data?.message || error?.message || fallback;
+  const binaryMessage = decodeBinaryErrorMessage(error?.response?.data);
+  return binaryMessage || error?.response?.data?.message || error?.message || fallback;
 }
 
 export async function fetchPdfArrayBuffer(relativeApiPath) {
@@ -44,9 +59,26 @@ export async function fetchPdfArrayBuffer(relativeApiPath) {
 }
 
 export async function downloadProtectedFile(relativeApiPath, fallbackFilename = 'document.pdf') {
-  const response = await api.get(relativeApiPath, {
-    responseType: 'blob',
-  });
+  let response;
+  try {
+    response = await api.get(relativeApiPath, {
+      responseType: 'blob',
+    });
+  } catch (err) {
+    if (err?.response?.data instanceof Blob) {
+      let parsedMessage = '';
+      try {
+        const text = await err.response.data.text();
+        parsedMessage = JSON.parse(text)?.message || '';
+      } catch {
+        parsedMessage = '';
+      }
+      if (parsedMessage) {
+        throw new Error(parsedMessage);
+      }
+    }
+    throw err;
+  }
   const disposition = response.headers['content-disposition'] || '';
   const match = /filename="?([^";\n]+)"?/i.exec(disposition);
   const fileName = match?.[1] || fallbackFilename;

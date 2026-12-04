@@ -14,7 +14,14 @@ import DocumentSubmission from '../src/models/DocumentSubmission.js';
 import RevokedToken from '../src/models/RevokedToken.js';
 import User from '../src/models/User.js';
 import { inspectPdfBuffer } from '../src/services/pdfService.js';
-import { deletePrivateFileIfExists, ensureUploadDirectories, readPrivateFile } from '../src/utils/fileStorage.js';
+import {
+  deleteGridFsFileIfExists,
+  deletePrivateFileIfExists,
+  ensureUploadDirectories,
+  readGridFsFile,
+  readPrivateFile,
+  writeGridFsFile,
+} from '../src/utils/fileStorage.js';
 import { ensureSeedSuperAdmin } from '../src/utils/seedAdmin.js';
 
 const TINY_PNG_DATA_URL =
@@ -538,5 +545,30 @@ describe('DocVault API & AcroForm PDF Integration Suite', () => {
     ]);
     assert.ok(staffAList.body.items.some((i) => i.documentId === autoDocId));
     assert.ok(staffBList.body.items.some((i) => i.documentId === autoDocId));
+  });
+
+  it('stores, reads, deletes GridFS PDFs and falls back to GridFS when missing on local disk', async () => {
+    const tempKey = `originals/test-gridfs-${Date.now()}.pdf`;
+    const samplePdf = await buildFlatTestPdf();
+
+    try {
+      await writeGridFsFile(tempKey, samplePdf);
+
+      const gridBuffer = await readGridFsFile(tempKey);
+      assert.equal(Buffer.compare(gridBuffer, samplePdf), 0);
+
+      // Even when running under the local driver, readPrivateFile falls back to GridFS if absent on disk
+      const resolvedBuffer = await readPrivateFile(tempKey);
+      assert.equal(Buffer.compare(resolvedBuffer, samplePdf), 0);
+
+      await deleteGridFsFileIfExists(tempKey);
+
+      await assert.rejects(
+        () => readGridFsFile(tempKey),
+        (err) => err.statusCode === 404
+      );
+    } finally {
+      await deleteGridFsFileIfExists(tempKey);
+    }
   });
 });

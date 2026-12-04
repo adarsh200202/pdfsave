@@ -8,6 +8,7 @@
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
     "seed": "node src/utils/seedAdmin.js",
+    "migrate:gridfs": "node src/utils/migrateLocalToGridfs.js",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
