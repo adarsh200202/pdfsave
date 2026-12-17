@@ -18,9 +18,28 @@ import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import {
   computeSha256,
+  deletePrivateFileIfExists,
   readPrivateFile,
   writePrivateFile,
 } from '../utils/fileStorage.js';
+
+function parseRequiredFieldNames(rawInput) {
+  if (rawInput === undefined) return null;
+  let parsed = rawInput;
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return new Set();
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new ApiError(400, 'Invalid requiredFieldNames format.');
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    throw new ApiError(400, 'requiredFieldNames must be an array of field names.');
+  }
+  return new Set(parsed.map((name) => String(name || '').trim()).filter(Boolean));
+}
 
 export const inspectUploadedPdf = asyncHandler(async (req, res) => {
   if (!req.file?.buffer) {
@@ -53,6 +72,7 @@ export const inspectUploadedPdf = asyncHandler(async (req, res) => {
         isReadOnly: f.isReadOnly,
         options: f.options,
         defaultValue: f.defaultValue,
+        widgets: f.widgets,
       })),
     },
   });
@@ -79,6 +99,7 @@ export const uploadDocument = asyncHandler(async (req, res) => {
 
   // By default, assign every uploaded PDF to every active staff member unless explicitly disabled.
   const autoAssign = req.body.autoAssign !== 'false' && req.body.autoAssign !== false;
+  const requiredFieldSet = parseRequiredFieldNames(req.body.requiredFieldNames);
   const parsedDueDate = req.body.dueDate ? new Date(req.body.dueDate) : null;
   if (parsedDueDate && Number.isNaN(parsedDueDate.getTime())) {
     throw new ApiError(400, 'Invalid due date format.');
@@ -135,7 +156,11 @@ export const uploadDocument = asyncHandler(async (req, res) => {
         options: f.options,
         defaultValue: f.defaultValue,
         isReadOnly: f.isReadOnly,
-        isRequired: f.isRequired,
+        isRequired: f.isReadOnly
+          ? false
+          : requiredFieldSet !== null
+          ? requiredFieldSet.has(f.fieldName)
+          : Boolean(f.isRequired),
         isMultiline: f.isMultiline,
         maxLength: f.maxLength,
         sortOrder: f.sortOrder,
@@ -185,7 +210,7 @@ export const uploadDocument = asyncHandler(async (req, res) => {
 });
 
 export const listAdminDocuments = asyncHandler(async (req, res) => {
-  const { q = '', status = 'all', page = 1, limit = 15 } = req.query;
+  const { q = '', status = 'all', staffId = '', page = 1, limit = 15 } = req.query;
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 15));
 
@@ -195,19 +220,43 @@ export const listAdminDocuments = asyncHandler(async (req, res) => {
     docFilter.$or = [{ title: regex }, { originalFileName: regex }, { description: regex }];
   }
 
-  // If filtering by assignment status, narrow matching document IDs first
-  if (status && status !== 'all') {
-    if (status === 'unassigned') {
-      const assignedIds = await DocumentAssignment.distinct('documentId');
-      docFilter._id = { $nin: assignedIds };
-    } else {
-      const assignmentStatusFilter =
-        status === 'completed'
-          ? { status: { $in: ['submitted', 'locked'] } }
-          : { status };
-      const matchingDocIds = await DocumentAssignment.distinct('documentId', assignmentStatusFilter);
-      docFilter._id = { $in: matchingDocIds };
+  const trimmedStaffId = String(staffId || '').trim();
+  if (trimmedStaffId) {
+    if (!mongoose.Types.ObjectId.isValid(trimmedStaffId)) {
+      throw new ApiError(400, 'Invalid staffId filter.');
     }
+  }
+
+  const assignmentStatusMap = {
+    completed: { $in: ['submitted', 'locked'] },
+    awaiting: { $in: ['pending', 'in_progress'] },
+    attention: { $in: ['pending', 'in_progress', 'reopened'] },
+    pending: 'pending',
+    in_progress: 'in_progress',
+    reopened: 'reopened',
+  };
+
+  if (status === 'unassigned') {
+    const assignedQuery = trimmedStaffId ? { staffId: trimmedStaffId } : {};
+    const assignedIds = await DocumentAssignment.distinct('documentId', assignedQuery);
+    docFilter._id = { $nin: assignedIds };
+  } else if (
+    (status && status !== 'all') ||
+    trimmedStaffId
+  ) {
+    const assignmentMatch = {};
+    if (trimmedStaffId) {
+      assignmentMatch.staffId = trimmedStaffId;
+    }
+    if (status && status !== 'all' && status !== 'assigned') {
+      if (Object.prototype.hasOwnProperty.call(assignmentStatusMap, status)) {
+        assignmentMatch.status = assignmentStatusMap[status];
+      } else {
+        assignmentMatch.status = status;
+      }
+    }
+    const matchingDocIds = await DocumentAssignment.distinct('documentId', assignmentMatch);
+    docFilter._id = { $in: matchingDocIds };
   }
 
   const [total, documents] = await Promise.all([
@@ -221,13 +270,25 @@ export const listAdminDocuments = asyncHandler(async (req, res) => {
   ]);
 
   const docIds = documents.map((d) => d._id);
-  const assignments = docIds.length
-    ? await DocumentAssignment.find({ documentId: { $in: docIds } })
-        .populate('staffId', 'name email department jobTitle status')
-        .populate('reopenedBy', 'name email')
-        .sort({ updatedAt: -1 })
-        .lean()
-    : [];
+  const [assignments, requiredStats] = await Promise.all([
+    docIds.length
+      ? DocumentAssignment.find({ documentId: { $in: docIds } })
+          .populate('staffId', 'name email department jobTitle status')
+          .populate('reopenedBy', 'name email')
+          .sort({ updatedAt: -1 })
+          .lean()
+      : Promise.resolve([]),
+    docIds.length
+      ? DocumentField.aggregate([
+          { $match: { documentId: { $in: docIds }, scope: 'master', isRequired: true } },
+          { $group: { _id: '$documentId', count: { $sum: 1 } } },
+        ])
+      : Promise.resolve([]),
+  ]);
+
+  const requiredCountByDoc = new Map(
+    requiredStats.map((item) => [item._id.toString(), item.count])
+  );
 
   const assignmentsByDoc = new Map();
   for (const a of assignments) {
@@ -299,6 +360,7 @@ export const listAdminDocuments = asyncHandler(async (req, res) => {
       editabilityStatus: doc.editabilityStatus,
       editabilityWarnings: doc.editabilityWarnings,
       detectedFieldCount: doc.detectedFieldCount,
+      requiredFieldsCount: requiredCountByDoc.get(doc._id.toString()) || 0,
       fieldTypeCounts: doc.fieldTypeCounts,
       uploadedBy: doc.uploadedBy,
       createdAt: doc.createdAt,
@@ -653,5 +715,171 @@ export const reopenDocumentAssignment = asyncHandler(async (req, res) => {
     success: true,
     message: 'Document unlocked and reopened for staff correction.',
     assignment: assignment.toJSON(),
+  });
+});
+
+export const updateDocumentRequiredFields = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, 'Invalid document ID.');
+  }
+
+  const requiredFieldSet = parseRequiredFieldNames(req.body.requiredFieldNames);
+  if (requiredFieldSet === null) {
+    throw new ApiError(400, 'requiredFieldNames is required.');
+  }
+
+  const doc = await Document.findById(id);
+  if (!doc) {
+    throw new ApiError(404, 'Document not found.');
+  }
+
+  const masterFields = await DocumentField.find({
+    documentId: doc._id,
+    scope: 'master',
+  }).sort({ sortOrder: 1 });
+
+  if (masterFields.length === 0) {
+    throw new ApiError(
+      400,
+      'This document does not contain native AcroForm fields to mark as required.'
+    );
+  }
+
+  const masterOps = [];
+  const assignmentOps = [];
+  const changedFields = [];
+  let requiredCount = 0;
+
+  for (const field of masterFields) {
+    const nextRequired = field.isReadOnly ? false : requiredFieldSet.has(field.fieldName);
+    if (nextRequired) {
+      requiredCount += 1;
+    }
+
+    const prevRequired = Boolean(field.isRequired);
+    if (prevRequired !== nextRequired) {
+      changedFields.push({
+        fieldName: field.fieldName,
+        fieldType: field.fieldType,
+        pageNumber: field.pageNumber || 1,
+        oldValue: prevRequired ? 'Required' : 'Optional',
+        newValue: nextRequired ? 'Required' : 'Optional',
+      });
+    }
+
+    masterOps.push({
+      updateOne: {
+        filter: { _id: field._id },
+        update: { $set: { isRequired: nextRequired } },
+      },
+    });
+    assignmentOps.push({
+      updateMany: {
+        filter: { documentId: doc._id, scope: 'assignment', fieldName: field.fieldName },
+        update: { $set: { isRequired: nextRequired } },
+      },
+    });
+  }
+
+  if (masterOps.length > 0) {
+    await Promise.all([
+      DocumentField.bulkWrite(masterOps),
+      DocumentField.bulkWrite(assignmentOps),
+    ]);
+  }
+
+  const updatedMasterFields = await DocumentField.find({
+    documentId: doc._id,
+    scope: 'master',
+  })
+    .sort({ sortOrder: 1 })
+    .lean();
+
+  if (changedFields.length > 0) {
+    await recordActivity({
+      req,
+      actor: req.user,
+      documentId: doc._id,
+      action: 'REQUIRED_FIELDS_UPDATED',
+      details: `Updated required fields for "${doc.title}": ${requiredCount} of ${updatedMasterFields.length} field(s) marked required (${changedFields.length} updated).`,
+      fieldChanges: changedFields,
+      metadata: {
+        requiredCount,
+        totalFieldsCount: updatedMasterFields.length,
+        changedCount: changedFields.length,
+      },
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    message: `Saved required field settings (${requiredCount} required).`,
+    documentId: doc._id,
+    requiredCount,
+    totalFieldsCount: updatedMasterFields.length,
+    masterFields: updatedMasterFields,
+  });
+});
+
+export const deleteAdminDocument = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, 'Invalid document ID.');
+  }
+
+  const doc = await Document.findById(id);
+  if (!doc) {
+    throw new ApiError(404, 'Document not found.');
+  }
+
+  const [assignments, revisions, submissions] = await Promise.all([
+    DocumentAssignment.find({ documentId: doc._id }),
+    DocumentRevision.find({ documentId: doc._id }),
+    DocumentSubmission.find({ documentId: doc._id }),
+  ]);
+
+  const filesToDelete = new Set();
+  if (doc.storedOriginalPath) filesToDelete.add(doc.storedOriginalPath);
+  for (const a of assignments) {
+    if (a.workingFilePath) filesToDelete.add(a.workingFilePath);
+    if (a.submittedFilePath) filesToDelete.add(a.submittedFilePath);
+  }
+  for (const r of revisions) {
+    if (r.filePath) filesToDelete.add(r.filePath);
+  }
+  for (const s of submissions) {
+    if (s.pdfFilePath) filesToDelete.add(s.pdfFilePath);
+  }
+
+  await Promise.all([
+    DocumentField.deleteMany({ documentId: doc._id }),
+    DocumentRevision.deleteMany({ documentId: doc._id }),
+    DocumentSubmission.deleteMany({ documentId: doc._id }),
+    DocumentAssignment.deleteMany({ documentId: doc._id }),
+  ]);
+  await Document.deleteOne({ _id: doc._id });
+
+  await Promise.all([...filesToDelete].map((fp) => deletePrivateFileIfExists(fp)));
+
+  await recordActivity({
+    req,
+    actor: req.user,
+    documentId: doc._id,
+    action: 'DOCUMENT_DELETED',
+    details: `Deleted PDF "${doc.title}" (${doc.originalFileName}) and removed ${assignments.length} staff assignment(s).`,
+    metadata: {
+      title: doc.title,
+      originalFileName: doc.originalFileName,
+      removedAssignmentsCount: assignments.length,
+      removedRevisionsCount: revisions.length,
+    },
+  });
+
+  res.status(200).json({
+    success: true,
+    message: `PDF "${doc.title}" deleted.`,
+    deletedDocumentId: doc._id,
+    removedAssignmentsCount: assignments.length,
   });
 });

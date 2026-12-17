@@ -14,7 +14,9 @@ export function normalizeComparableValue(val) {
 
 export function isValueFilled(val, fieldType) {
   if (val === undefined || val === null) return false;
-  if (fieldType === 'checkbox') return val === true || val === 'true' || val === 'Yes' || val === 'On';
+  if (fieldType === 'checkbox') {
+    return val === true || val === 'true' || val === 'Yes' || val === 'On' || val === '1';
+  }
   if (Array.isArray(val)) return val.length > 0;
   return String(val).trim().length > 0;
 }
@@ -89,6 +91,7 @@ export async function syncAssignmentFieldRecords({
       $set: {
         value: val,
         isFilled: filled,
+        isRequired: Boolean(f.isRequired),
         fieldLabel: f.fieldLabel || f.fieldName,
         fieldType: f.fieldType,
         pageNumber: f.pageNumber,
@@ -105,7 +108,6 @@ export async function syncAssignmentFieldRecords({
         options: f.options,
         defaultValue: f.defaultValue,
         isReadOnly: f.isReadOnly,
-        isRequired: f.isRequired,
         isMultiline: f.isMultiline,
         maxLength: f.maxLength,
       },

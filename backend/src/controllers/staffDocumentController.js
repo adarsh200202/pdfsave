@@ -8,6 +8,7 @@ import {
   buildSubmissionFieldValues,
   computeFieldDiffs,
   countFilledFields,
+  isValueFilled,
   syncAssignmentFieldRecords,
 } from '../services/assignmentSyncService.js';
 import { recordActivity } from '../services/auditService.js';
@@ -68,6 +69,8 @@ export const listStaffDocuments = asyncHandler(async (req, res) => {
   if (status && status !== 'all') {
     if (status === 'submitted' || status === 'completed') {
       filtered = filtered.filter((a) => ['submitted', 'locked'].includes(a.status));
+    } else if (status === 'awaiting') {
+      filtered = filtered.filter((a) => ['pending', 'in_progress', 'reopened'].includes(a.status));
     } else {
       filtered = filtered.filter((a) => a.status === status);
     }
@@ -84,38 +87,74 @@ export const listStaffDocuments = asyncHandler(async (req, res) => {
   }
 
   const total = filtered.length;
-  const paged = filtered.slice((pageNum - 1) * limitNum, pageNum * limitNum).map((a) => ({
-    _id: a._id,
-    documentId: a.documentId._id,
-    document: {
-      _id: a.documentId._id,
-      title: a.documentId.title,
-      description: a.documentId.description,
-      originalFileName: a.documentId.originalFileName,
-      pageCount: a.documentId.pageCount,
-      isEditableAcroForm: a.documentId.isEditableAcroForm,
-      allowOverlayMode: a.documentId.allowOverlayMode,
-      editabilityStatus: a.documentId.editabilityStatus,
-      detectedFieldCount: a.documentId.detectedFieldCount,
-    },
-    assignedBy: a.assignedBy,
-    assignedAt: a.assignedAt,
-    dueDate: a.dueDate,
-    instructions: a.instructions || a.documentId.instructions,
-    status: a.status,
-    isLocked: a.isLocked,
-    filledFieldsCount: a.filledFieldsCount,
-    totalFieldsCount: a.totalFieldsCount,
-    currentRevision: a.currentRevision,
-    lastSavedAt: a.lastSavedAt,
-    submittedAt: a.submittedAt,
-    lockedAt: a.lockedAt,
-    reopenedAt: a.reopenedAt,
-    reopenedBy: a.reopenedBy,
-    reopenReason: a.reopenReason,
-    reopenCount: a.reopenCount,
-    hasSubmittedFile: Boolean(a.submittedFilePath),
-  }));
+  const pagedAssignments = filtered.slice((pageNum - 1) * limitNum, pageNum * limitNum);
+  const pagedDocIds = [...new Set(pagedAssignments.map((a) => a.documentId._id))];
+
+  const requiredMasterFields = pagedDocIds.length
+    ? await DocumentField.find({
+        documentId: { $in: pagedDocIds },
+        scope: 'master',
+        isRequired: true,
+      })
+        .select('documentId fieldName fieldLabel fieldType pageNumber isReadOnly sortOrder')
+        .sort({ sortOrder: 1 })
+        .lean()
+    : [];
+
+  const reqFieldsByDoc = new Map();
+  for (const f of requiredMasterFields) {
+    const key = f.documentId.toString();
+    if (!reqFieldsByDoc.has(key)) reqFieldsByDoc.set(key, []);
+    reqFieldsByDoc.get(key).push(f);
+  }
+
+  const paged = pagedAssignments.map((a) => {
+    const docRequiredFields = reqFieldsByDoc.get(a.documentId._id.toString()) || [];
+    const reqSummary = docRequiredFields.map((f) => ({
+      fieldName: f.fieldName,
+      fieldLabel: f.fieldLabel || f.fieldName,
+      fieldType: f.fieldType,
+      pageNumber: f.pageNumber,
+      isFilled: isValueFilled(a.draftValues?.[f.fieldName], f.fieldType),
+    }));
+    const requiredFilledCount = reqSummary.filter((rf) => rf.isFilled).length;
+
+    return {
+      _id: a._id,
+      documentId: a.documentId._id,
+      document: {
+        _id: a.documentId._id,
+        title: a.documentId.title,
+        description: a.documentId.description,
+        originalFileName: a.documentId.originalFileName,
+        pageCount: a.documentId.pageCount,
+        isEditableAcroForm: a.documentId.isEditableAcroForm,
+        allowOverlayMode: a.documentId.allowOverlayMode,
+        editabilityStatus: a.documentId.editabilityStatus,
+        detectedFieldCount: a.documentId.detectedFieldCount,
+      },
+      assignedBy: a.assignedBy,
+      assignedAt: a.assignedAt,
+      dueDate: a.dueDate,
+      instructions: a.instructions || a.documentId.instructions,
+      status: a.status,
+      isLocked: a.isLocked,
+      filledFieldsCount: a.filledFieldsCount,
+      totalFieldsCount: a.totalFieldsCount,
+      requiredFieldsCount: reqSummary.length,
+      requiredFilledCount,
+      requiredFields: reqSummary,
+      currentRevision: a.currentRevision,
+      lastSavedAt: a.lastSavedAt,
+      submittedAt: a.submittedAt,
+      lockedAt: a.lockedAt,
+      reopenedAt: a.reopenedAt,
+      reopenedBy: a.reopenedBy,
+      reopenReason: a.reopenReason,
+      reopenCount: a.reopenCount,
+      hasSubmittedFile: Boolean(a.submittedFilePath),
+    };
+  });
 
   res.status(200).json({
     success: true,
@@ -127,6 +166,29 @@ export const listStaffDocuments = asyncHandler(async (req, res) => {
       total,
       totalPages: Math.max(1, Math.ceil(total / limitNum)),
     },
+  });
+});
+
+export const getStaffDocumentFields = asyncHandler(async (req, res) => {
+  const assignment = await resolveStaffAssignment(req.params.id, req.user._id);
+  const doc = assignment.documentId;
+
+  const [masterFields, fieldStates] = await Promise.all([
+    DocumentField.find({ documentId: doc._id, scope: 'master' }).sort({ sortOrder: 1 }).lean(),
+    DocumentField.find({ assignmentId: assignment._id, scope: 'assignment' })
+      .sort({ sortOrder: 1 })
+      .lean(),
+  ]);
+
+  res.status(200).json({
+    success: true,
+    assignment: {
+      ...assignment.toJSON(),
+      hasSubmittedFile: Boolean(assignment.submittedFilePath),
+      document: doc.toJSON(),
+    },
+    masterFields,
+    fieldStates,
   });
 });
 
@@ -344,13 +406,10 @@ export const submitStaffDocument = asyncHandler(async (req, res) => {
     ...incomingValues,
   };
 
-  // Validate required fields if PDF defines required AcroForm fields
-  const missingRequired = masterFields.filter((f) => {
-    if (!f.isRequired) return false;
-    const val = finalValues[f.fieldName];
-    if (f.fieldType === 'checkbox') return val !== true && val !== 'true' && val !== 'Yes' && val !== 'On';
-    return val === undefined || val === null || String(val).trim() === '';
-  });
+  // Validate required fields configured in PDF metadata or by Super Admin
+  const missingRequired = masterFields.filter(
+    (f) => f.isRequired && !isValueFilled(finalValues[f.fieldName], f.fieldType)
+  );
 
   if (missingRequired.length > 0) {
     throw new ApiError(

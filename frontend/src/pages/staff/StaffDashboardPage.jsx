@@ -100,6 +100,8 @@ export default function StaffDashboardPage() {
           subtitle={stats.reopened > 0 ? `${stats.reopened} reopened for review` : 'Your document queue'}
           icon={FolderCheck}
           tone="blue"
+          active={statusFilter === 'all'}
+          onClick={() => setStatusFilter('all')}
         />
         <StatCard
           title="Pending"
@@ -107,6 +109,8 @@ export default function StaffDashboardPage() {
           subtitle="Awaiting completion or submission"
           icon={Clock}
           tone="amber"
+          active={['awaiting', 'pending', 'in_progress', 'reopened'].includes(statusFilter)}
+          onClick={() => setStatusFilter((prev) => (prev === 'awaiting' ? 'all' : 'awaiting'))}
         />
         <StatCard
           title="Completed"
@@ -114,6 +118,8 @@ export default function StaffDashboardPage() {
           subtitle="Submitted and locked"
           icon={CheckCircle2}
           tone="emerald"
+          active={statusFilter === 'submitted'}
+          onClick={() => setStatusFilter((prev) => (prev === 'submitted' ? 'all' : 'submitted'))}
         />
       </div>
 
@@ -136,7 +142,8 @@ export default function StaffDashboardPage() {
           aria-label="Filter assigned PDFs by status"
         >
           <option value="all">All Statuses</option>
-          <option value="pending">Pending</option>
+          <option value="awaiting">All Pending (Queue)</option>
+          <option value="pending">Pending (Not Started)</option>
           <option value="in_progress">In Progress</option>
           <option value="submitted">Submitted / Locked</option>
           <option value="reopened">Reopened</option>
@@ -194,10 +201,26 @@ export default function StaffDashboardPage() {
                       <td className="py-3.5 px-4 text-xs text-slate-600 whitespace-nowrap">
                         {item.dueDate ? formatDate(item.dueDate) : 'No due date'}
                       </td>
-                      <td className="py-3.5 px-4 text-xs text-slate-700 tabular-nums">
-                        {item.totalFieldsCount > 0
-                          ? `${item.filledFieldsCount} / ${item.totalFieldsCount} fields`
-                          : 'Overlay doc'}
+                      <td className="py-3.5 px-4 text-xs text-slate-700 tabular-nums space-y-1">
+                        <div>
+                          {item.totalFieldsCount > 0
+                            ? `${item.filledFieldsCount} / ${item.totalFieldsCount} fields`
+                            : 'Overlay doc'}
+                        </div>
+                        {item.requiredFieldsCount > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/staff/required-fields?assignmentId=${item._id}`)}
+                            className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                              item.requiredFilledCount >= item.requiredFieldsCount
+                                ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+                            }`}
+                            title="View required fields highlighted on PDF"
+                          >
+                            Required: {item.requiredFilledCount ?? 0}/{item.requiredFieldsCount}
+                          </button>
+                        ) : null}
                       </td>
                       <td className="py-3.5 px-4">
                         <StatusBadge status={item.status} showLockIcon={locked} />

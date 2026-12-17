@@ -18,6 +18,9 @@ import {
   X,
   ZoomIn,
   ZoomOut,
+  Asterisk,
+  CheckCircle2,
+  ListChecks,
 } from 'lucide-react';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import LoadingSpinner from '../../components/LoadingSpinner';
@@ -35,6 +38,15 @@ import { formatDate, formatDateTime } from '../../utils/formatters';
 import { pdfjsLib } from '../../utils/pdfWorker';
 
 const ZOOM_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+function isFieldValueFilled(val, fieldType) {
+  if (val === undefined || val === null) return false;
+  if (fieldType === 'checkbox') {
+    return val === true || val === 'true' || val === 'Yes' || val === 'On' || val === '1';
+  }
+  if (Array.isArray(val)) return val.length > 0;
+  return String(val).trim().length > 0;
+}
 
 function resolveRadioOptionLabel(ann, pageNumber, masterField) {
   const rawBtnVal = ann.buttonValue ?? '';
@@ -169,6 +181,7 @@ export default function PdfEditorPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [assignment, setAssignment] = useState(null);
+  const [masterFields, setMasterFields] = useState([]);
 
   const [pdfDoc, setPdfDoc] = useState(null);
   const [numPages, setNumPages] = useState(0);
@@ -185,6 +198,8 @@ export default function PdfEditorPage() {
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [requiredPanelOpen, setRequiredPanelOpen] = useState(false);
+  const [focusedRequiredField, setFocusedRequiredField] = useState('');
   const [signatureTarget, setSignatureTarget] = useState(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
@@ -209,7 +224,10 @@ export default function PdfEditorPage() {
       const fields = res.masterFields || [];
       const mfMap = Object.fromEntries(fields.map((f) => [f.fieldName, f]));
       masterFieldsMapRef.current = mfMap;
+      setMasterFields(fields);
       setAssignment(assign);
+      setRequiredPanelOpen(fields.some((f) => f.isRequired) && !assign.isLocked && !['submitted', 'locked'].includes(assign.status));
+      setFocusedRequiredField('');
       setOverlayElements(assign.overlayElements || []);
 
       const initialVals = {};
@@ -388,6 +406,38 @@ export default function PdfEditorPage() {
     }
   };
 
+  const requiredFields = masterFields.filter((f) => f.isRequired);
+  const missingRequiredFields = requiredFields.filter(
+    (f) => !isFieldValueFilled(fieldValues[f.fieldName], f.fieldType)
+  );
+  const requiredFieldNamesSet = new Set(requiredFields.map((f) => f.fieldName));
+  const missingRequiredFieldNamesSet = new Set(
+    missingRequiredFields.map((f) => f.fieldName)
+  );
+
+  const handleRequestSubmit = () => {
+    if (isLocked || !assignment) return;
+    const latestValues = collectLatestFieldValues();
+    const missing = requiredFields.filter(
+      (f) => !isFieldValueFilled(latestValues[f.fieldName], f.fieldType)
+    );
+    if (missing.length > 0) {
+      setRequiredPanelOpen(true);
+      setFocusedRequiredField(missing[0].fieldName);
+      goToPage(missing[0].pageNumber || 1);
+      const previewNames = missing
+        .slice(0, 3)
+        .map((f) => f.fieldLabel || f.fieldName)
+        .join(', ');
+      const extraCount = missing.length > 3 ? ` (+${missing.length - 3} more)` : '';
+      toast.error(
+        `Please fill ${missing.length} required field${missing.length === 1 ? '' : 's'} first: ${previewNames}${extraCount}`
+      );
+      return;
+    }
+    setSubmitModalOpen(true);
+  };
+
   const handleFitWidth = async () => {
     if (!pdfDoc || !scrollContainerRef.current) return;
     const page = await pdfDoc.getPage(activePage);
@@ -557,6 +607,22 @@ export default function PdfEditorPage() {
 
         {/* Save / Submit / Download / Optional Details */}
         <div className="flex items-center gap-2">
+          {requiredFields.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setRequiredPanelOpen((v) => !v)}
+              title="Toggle required fields checklist & highlight on PDF"
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                missingRequiredFields.length > 0 && !isLocked
+                  ? 'bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+              }`}
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+              Required: {requiredFields.length - missingRequiredFields.length}/{requiredFields.length}
+            </button>
+          ) : null}
+
           {!isLocked ? (
             <>
               <button
@@ -570,7 +636,7 @@ export default function PdfEditorPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setSubmitModalOpen(true)}
+                onClick={handleRequestSubmit}
                 disabled={savingDraft || submittingFinal}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-brand-600 text-xs font-semibold text-white hover:bg-brand-700 shadow-sm disabled:opacity-50"
               >
@@ -678,6 +744,9 @@ export default function PdfEditorPage() {
           annotationsByPage={annotationsByPage}
           fieldObjects={fieldObjects}
           fieldValues={fieldValues}
+          requiredFieldNames={requiredFieldNamesSet}
+          missingRequiredFieldNames={missingRequiredFieldNamesSet}
+          focusedFieldName={focusedRequiredField}
           onNativeFormChange={handleNativeFormChange}
           onOpenSignature={(field) => setSignatureTarget(field)}
           overlayElements={overlayElements}
@@ -688,6 +757,82 @@ export default function PdfEditorPage() {
           scrollContainerRef={scrollContainerRef}
           scrollToPageRequest={scrollToPageRequest}
         />
+
+        {/* Clean Required Fields Guide Drawer */}
+        {requiredPanelOpen && requiredFields.length > 0 ? (
+          <aside className="w-72 shrink-0 border-l border-slate-200 bg-white flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div>
+                <h2 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
+                  Required Fields ({requiredFields.length - missingRequiredFields.length}/
+                  {requiredFields.length})
+                </h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Click any item to locate it on the PDF
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRequiredPanelOpen(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-700"
+                aria-label="Close required fields panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100 doc-scroll">
+              {requiredFields.map((rf) => {
+                const isFilled = isFieldValueFilled(fieldValues[rf.fieldName], rf.fieldType);
+                const isFocused = focusedRequiredField === rf.fieldName;
+
+                return (
+                  <button
+                    key={rf.fieldName}
+                    type="button"
+                    onClick={() => {
+                      setFocusedRequiredField(rf.fieldName);
+                      goToPage(rf.pageNumber || 1);
+                    }}
+                    className={`w-full text-left px-3.5 py-2.5 transition-colors flex items-start gap-2.5 ${
+                      isFocused
+                        ? 'bg-amber-50'
+                        : isFilled
+                        ? 'bg-emerald-50/35 hover:bg-emerald-50/60'
+                        : 'bg-rose-50/35 hover:bg-rose-50/60'
+                    }`}
+                  >
+                    {isFilled ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <span className="w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                        <Asterisk className="w-2.5 h-2.5" />
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-slate-900 break-words">
+                        {rf.fieldLabel || rf.fieldName}
+                      </p>
+                      <div className="flex items-center gap-2 mt-0.5 text-[10px]">
+                        <span
+                          className={`font-medium ${
+                            isFilled ? 'text-emerald-700' : 'text-rose-700'
+                          }`}
+                        >
+                          {isFilled ? 'Completed' : 'Required'}
+                        </span>
+                        <span className="text-slate-400">•</span>
+                        <span className="text-slate-500 capitalize">{rf.fieldType}</span>
+                        <span className="text-slate-400">•</span>
+                        <span className="text-slate-500">Page {rf.pageNumber}</span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+        ) : null}
 
         {/* Clean Instructions & Schedule Drawer (only opened if user clicks Details) */}
         {detailsOpen ? (

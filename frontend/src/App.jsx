@@ -8,9 +8,11 @@ import AdminDashboardPage from './pages/admin/AdminDashboardPage';
 import AdminDocumentDetailPage from './pages/admin/AdminDocumentDetailPage';
 import AdminDocumentsPage from './pages/admin/AdminDocumentsPage';
 import AdminReportsPage from './pages/admin/AdminReportsPage';
+import AdminRequiredFieldsPage from './pages/admin/AdminRequiredFieldsPage';
 import AdminStaffPage from './pages/admin/AdminStaffPage';
 import PdfEditorPage from './pages/staff/PdfEditorPage';
 import StaffDashboardPage from './pages/staff/StaffDashboardPage';
+import StaffRequiredFieldsPage from './pages/staff/StaffRequiredFieldsPage';
 
 function RootRedirect() {
   const { loading, isAuthenticated, user } = useAuth();
@@ -38,6 +40,8 @@ export default function App() {
               <Route path="/admin/dashboard" element={<AdminDashboardPage />} />
               <Route path="/admin/documents" element={<AdminDocumentsPage />} />
               <Route path="/admin/documents/:id" element={<AdminDocumentDetailPage />} />
+              <Route path="/admin/required-fields" element={<AdminRequiredFieldsPage />} />
+              <Route path="/admin/required-fields/:id" element={<AdminRequiredFieldsPage />} />
               <Route path="/admin/staff" element={<AdminStaffPage />} />
               <Route path="/admin/reports" element={<AdminReportsPage />} />
             </Route>
@@ -47,6 +51,7 @@ export default function App() {
           <Route element={<ProtectedRoute allowedRoles={['staff']} />}>
             <Route element={<DashboardLayout />}>
               <Route path="/staff/dashboard" element={<StaffDashboardPage />} />
+              <Route path="/staff/required-fields" element={<StaffRequiredFieldsPage />} />
             </Route>
             <Route path="/staff/editor/:id" element={<PdfEditorPage />} />
           </Route>

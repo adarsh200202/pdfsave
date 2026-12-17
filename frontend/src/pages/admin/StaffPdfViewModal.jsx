@@ -564,6 +564,11 @@ export default function StaffPdfViewModal({ isOpen, onClose, loading, staffDetai
                                       ) : null}
                                     </div>
                                     <div className="flex items-center gap-1 shrink-0">
+                                      {f.isRequired ? (
+                                        <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-semibold">
+                                          Required
+                                        </span>
+                                      ) : null}
                                       <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium capitalize">
                                         {f.fieldType}
                                       </span>

@@ -571,4 +571,222 @@ describe('DocVault API & AcroForm PDF Integration Suite', () => {
       await deleteGridFsFileIfExists(tempKey);
     }
   });
+
+  it('configures required fields on upload and update, syncs assignments, and enforces them on staff submit', async () => {
+    const acroBuffer = await buildEditableTestPdf();
+
+    // Inspect returns widget coordinates for upload-time visual PDF field selection
+    const inspectReqRes = await request(app)
+      .post('/api/admin/documents/inspect')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .attach('file', acroBuffer, { filename: 'required_test.pdf', contentType: 'application/pdf' });
+    assert.equal(inspectReqRes.status, 200);
+    assert.ok(Array.isArray(inspectReqRes.body.inspection.fields[0]?.widgets));
+    assert.ok(inspectReqRes.body.inspection.fields[0].widgets.length >= 1);
+
+    const uploadRes = await request(app)
+      .post('/api/admin/documents/upload')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .field('title', 'Required Fields Enforcement PDF')
+      .field('requiredFieldNames', JSON.stringify(['employee_name']))
+      .attach('file', acroBuffer, { filename: 'required_test.pdf', contentType: 'application/pdf' });
+
+    assert.equal(uploadRes.status, 201);
+    const reqDocId = uploadRes.body.document._id;
+    createdDocIds.push(reqDocId);
+
+    // List endpoint reports requiredFieldsCount = 1
+    const docsListRes = await request(app)
+      .get('/api/admin/documents?q=Required+Fields+Enforcement+PDF')
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(docsListRes.status, 200);
+    const listed = docsListRes.body.items.find((d) => d._id === reqDocId);
+    assert.ok(listed);
+    assert.equal(listed.requiredFieldsCount, 1);
+
+    // Super Admin updates required fields to employee_name + policy_agreed
+    const updateReqRes = await request(app)
+      .put(`/api/admin/documents/${reqDocId}/required-fields`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ requiredFieldNames: ['employee_name', 'policy_agreed'] });
+    assert.equal(updateReqRes.status, 200);
+    assert.equal(updateReqRes.body.requiredCount, 2);
+
+    // Audit log records REQUIRED_FIELDS_UPDATED
+    const actRes = await request(app)
+      .get(`/api/admin/documents/${reqDocId}/activity`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(actRes.status, 200);
+    assert.ok(actRes.body.logs.some((l) => l.action === 'REQUIRED_FIELDS_UPDATED'));
+
+    // Both Staff A and Staff B receive updated requiredFieldsCount and fields endpoint
+    const [listA, listB] = await Promise.all([
+      request(app).get('/api/staff/documents').set('Authorization', `Bearer ${staffAToken}`),
+      request(app).get('/api/staff/documents').set('Authorization', `Bearer ${staffBToken}`),
+    ]);
+    const reqAssignA = listA.body.items.find((i) => i.documentId === reqDocId);
+    const reqAssignB = listB.body.items.find((i) => i.documentId === reqDocId);
+    assert.ok(reqAssignA);
+    assert.ok(reqAssignB);
+    assert.equal(reqAssignA.requiredFieldsCount, 2);
+    assert.equal(reqAssignB.requiredFieldsCount, 2);
+    assert.equal(reqAssignB.requiredFilledCount, 0);
+
+    // Staff read-only fields endpoint enforces ownership (403 for other staff) and returns masterFields
+    const crossFields = await request(app)
+      .get(`/api/staff/documents/${reqAssignB._id}/fields`)
+      .set('Authorization', `Bearer ${staffAToken}`);
+    assert.equal(crossFields.status, 403);
+
+    const fieldsBRes = await request(app)
+      .get(`/api/staff/documents/${reqAssignB._id}/fields`)
+      .set('Authorization', `Bearer ${staffBToken}`);
+    assert.equal(fieldsBRes.status, 200);
+    assert.deepEqual(
+      fieldsBRes.body.masterFields.filter((f) => f.isRequired).map((f) => f.fieldName).sort(),
+      ['employee_name', 'policy_agreed']
+    );
+
+    const editorB = await request(app)
+      .get(`/api/staff/documents/${reqAssignB._id}/editor`)
+      .set('Authorization', `Bearer ${staffBToken}`);
+    assert.equal(editorB.status, 200);
+    const requiredNames = editorB.body.masterFields
+      .filter((f) => f.isRequired)
+      .map((f) => f.fieldName)
+      .sort();
+    assert.deepEqual(requiredNames, ['employee_name', 'policy_agreed']);
+
+    // Submitting without required checkbox fails with 400
+    const missingSubmit = await request(app)
+      .post(`/api/staff/documents/${reqAssignB._id}/submit`)
+      .set('Authorization', `Bearer ${staffBToken}`)
+      .send({
+        fieldValues: {
+          employee_name: 'Beta Tester',
+          policy_agreed: false,
+        },
+      });
+    assert.equal(missingSubmit.status, 400);
+    assert.ok(/policy_agreed|Policy Agreed/i.test(missingSubmit.body.message));
+
+    // Submitting with both required fields filled succeeds (optional fields left blank)
+    const okSubmit = await request(app)
+      .post(`/api/staff/documents/${reqAssignB._id}/submit`)
+      .set('Authorization', `Bearer ${staffBToken}`)
+      .send({
+        fieldValues: {
+          employee_name: 'Beta Tester',
+          policy_agreed: true,
+        },
+      });
+    assert.equal(okSubmit.status, 200);
+    assert.equal(okSubmit.body.assignment.status, 'locked');
+  });
+
+  it('filters documents by status and staffId and deletes a PDF with all associated copies and files', async () => {
+    const acroBuffer = await buildEditableTestPdf();
+    const uploadRes = await request(app)
+      .post('/api/admin/documents/upload')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .field('title', 'Deletable Filter Test PDF')
+      .field('autoAssign', 'false')
+      .attach('file', acroBuffer, { filename: 'deletable_filter.pdf', contentType: 'application/pdf' });
+    assert.equal(uploadRes.status, 201);
+    const delDocId = uploadRes.body.document._id;
+    createdDocIds.push(delDocId);
+
+    // Unassigned filter finds the new document before assignment
+    const unassignedRes = await request(app)
+      .get('/api/admin/documents?status=unassigned&q=Deletable+Filter+Test+PDF')
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(unassignedRes.status, 200);
+    assert.ok(unassignedRes.body.items.some((d) => d._id === delDocId));
+
+    // Assign to Staff A only and save a draft (in_progress)
+    const assignRes = await request(app)
+      .post(`/api/admin/documents/${delDocId}/assign`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ staffIds: [staffAId] });
+    assert.equal(assignRes.status, 201);
+    const assignId = assignRes.body.newlyAssigned[0]._id;
+
+    const draftRes = await request(app)
+      .post(`/api/staff/documents/${assignId}/save-draft`)
+      .set('Authorization', `Bearer ${staffAToken}`)
+      .send({ fieldValues: { employee_name: 'Temp Draft User' } });
+    assert.equal(draftRes.status, 200);
+
+    // Assigned, awaiting, attention, and staffId filters find the document
+    const [assignedRes, awaitingRes, attentionRes, staffFilteredRes, wrongStaffRes] =
+      await Promise.all([
+        request(app)
+          .get(`/api/admin/documents?status=assigned&staffId=${staffAId}`)
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(app)
+          .get('/api/admin/documents?status=awaiting&q=Deletable+Filter+Test+PDF')
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(app)
+          .get('/api/admin/documents?status=attention&q=Deletable+Filter+Test+PDF')
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(app)
+          .get(`/api/admin/documents?staffId=${staffAId}&q=Deletable+Filter+Test+PDF`)
+          .set('Authorization', `Bearer ${adminToken}`),
+        request(app)
+          .get(`/api/admin/documents?staffId=${staffBId}&q=Deletable+Filter+Test+PDF`)
+          .set('Authorization', `Bearer ${adminToken}`),
+      ]);
+
+    assert.ok(assignedRes.body.items.some((d) => d._id === delDocId));
+    assert.ok(awaitingRes.body.items.some((d) => d._id === delDocId));
+    assert.ok(attentionRes.body.items.some((d) => d._id === delDocId));
+    assert.ok(staffFilteredRes.body.items.some((d) => d._id === delDocId));
+    assert.equal(wrongStaffRes.body.items.length, 0);
+
+    // Staff cannot delete documents
+    const staffDeleteRes = await request(app)
+      .delete(`/api/admin/documents/${delDocId}`)
+      .set('Authorization', `Bearer ${staffAToken}`);
+    assert.equal(staffDeleteRes.status, 403);
+
+    const beforeOverview = await request(app)
+      .get('/api/admin/reports/overview')
+      .set('Authorization', `Bearer ${adminToken}`);
+    const beforeDocsCount = beforeOverview.body.overview.totalDocuments;
+
+    // Super Admin deletes the PDF document
+    const deleteRes = await request(app)
+      .delete(`/api/admin/documents/${delDocId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(deleteRes.status, 200);
+    assert.equal(deleteRes.body.deletedDocumentId, delDocId);
+    assert.equal(deleteRes.body.removedAssignmentsCount, 1);
+
+    // Document & related assignment records are deleted, while audit log records DOCUMENT_DELETED
+    const [docCount, assignCount, fieldCount, revCount, subCount, deleteLog] = await Promise.all([
+      Document.countDocuments({ _id: delDocId }),
+      DocumentAssignment.countDocuments({ documentId: delDocId }),
+      DocumentField.countDocuments({ documentId: delDocId }),
+      DocumentRevision.countDocuments({ documentId: delDocId }),
+      DocumentSubmission.countDocuments({ documentId: delDocId }),
+      ActivityLog.findOne({ documentId: delDocId, action: 'DOCUMENT_DELETED' }),
+    ]);
+
+    assert.equal(docCount, 0);
+    assert.equal(assignCount, 0);
+    assert.equal(fieldCount, 0);
+    assert.equal(revCount, 0);
+    assert.equal(subCount, 0);
+    assert.ok(deleteLog);
+
+    const getDeletedRes = await request(app)
+      .get(`/api/admin/documents/${delDocId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(getDeletedRes.status, 404);
+
+    const afterOverview = await request(app)
+      .get('/api/admin/reports/overview')
+      .set('Authorization', `Bearer ${adminToken}`);
+    assert.equal(afterOverview.body.overview.totalDocuments, beforeDocsCount - 1);
+  });
 });

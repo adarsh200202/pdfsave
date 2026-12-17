@@ -126,6 +126,11 @@ export const adminDocumentsApi = {
       .then((r) => r.data),
   list: (params) => api.get('/admin/documents', { params }).then((r) => r.data),
   getById: (id) => api.get(`/admin/documents/${id}`).then((r) => r.data),
+  remove: (id) => api.delete(`/admin/documents/${id}`).then((r) => r.data),
+  updateRequiredFields: (id, requiredFieldNames) =>
+    api
+      .put(`/admin/documents/${id}/required-fields`, { requiredFieldNames })
+      .then((r) => r.data),
   assign: (id, payload) => api.post(`/admin/documents/${id}/assign`, payload).then((r) => r.data),
   getSubmissions: (id) => api.get(`/admin/documents/${id}/submissions`).then((r) => r.data),
   getActivity: (id, params) => api.get(`/admin/documents/${id}/activity`, { params }).then((r) => r.data),
@@ -134,6 +139,7 @@ export const adminDocumentsApi = {
 
 export const staffApi = {
   listDocuments: (params) => api.get('/staff/documents', { params }).then((r) => r.data),
+  getFields: (id) => api.get(`/staff/documents/${id}/fields`).then((r) => r.data),
   getEditor: (id) => api.get(`/staff/documents/${id}/editor`).then((r) => r.data),
   saveDraft: (id, payload) => api.post(`/staff/documents/${id}/save-draft`, payload).then((r) => r.data),
   submit: (id, payload) => api.post(`/staff/documents/${id}/submit`, payload).then((r) => r.data),

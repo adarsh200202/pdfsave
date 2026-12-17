@@ -94,6 +94,9 @@ function NativeEditablePdfPage({
   pageAnnotations,
   fieldObjects,
   fieldValues,
+  requiredFieldNames,
+  missingRequiredFieldNames,
+  focusedFieldName,
   onNativeFormChange,
   onOpenSignature,
   overlayElements,
@@ -228,6 +231,20 @@ function NativeEditablePdfPage({
       ? (pageAnnotations || []).filter((ann) => ann.subtype === 'Widget' && ann.fieldType === 'Sig')
       : [];
 
+  // Visual non-blocking * indicators for AcroForm fields marked Required by Super Admin
+  const requiredHighlightWidgets =
+    !isLocked && isEditableAcroForm && viewport && requiredFieldNames?.size
+      ? (pageAnnotations || []).filter(
+          (ann) =>
+            ann.subtype === 'Widget' &&
+            ann.fieldType !== 'Sig' &&
+            ann.fieldName &&
+            requiredFieldNames.has(ann.fieldName) &&
+            Array.isArray(ann.rect) &&
+            ann.rect.length >= 4
+        )
+      : [];
+
   const pageOverlays =
     !isLocked && !isEditableAcroForm && allowOverlayMode
       ? (overlayElements || []).filter((el) => el.pageNumber === pageNumber)
@@ -261,6 +278,37 @@ function NativeEditablePdfPage({
         {/* Native PDF.js AcroForm AnnotationLayer (exact PDF positions, zero custom boxes) */}
         <div ref={annotationLayerRef} className="annotationLayer" />
 
+        {/* Non-blocking Required indicator overlays for Super Admin required fields */}
+        {requiredHighlightWidgets.map((ann) => {
+          const [vx1, vy1, vx2, vy2] = viewport.convertToViewportRectangle(ann.rect);
+          const left = Math.min(vx1, vx2);
+          const top = Math.min(vy1, vy2);
+          const width = Math.max(14, Math.abs(vx2 - vx1));
+          const height = Math.max(14, Math.abs(vy2 - vy1));
+          const isMissing = missingRequiredFieldNames?.has(ann.fieldName);
+          const isFocused = focusedFieldName === ann.fieldName;
+
+          return (
+            <div
+              key={`req_${ann.id}`}
+              style={{ left, top, width, height }}
+              className={`absolute z-[15] pointer-events-none rounded-[2px] ${
+                isFocused
+                  ? 'ring-2 ring-amber-400 ring-offset-1 border-2 border-rose-600'
+                  : isMissing
+                  ? 'border border-rose-500/80 ring-1 ring-rose-400/40'
+                  : 'border border-emerald-500/45'
+              }`}
+            >
+              {isMissing ? (
+                <span className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-rose-600 text-white text-[9px] font-bold flex items-center justify-center shadow-sm">
+                  *
+                </span>
+              ) : null}
+            </div>
+          );
+        })}
+
         {/* Signature Pad triggers ONLY for native /FT /Sig widgets */}
         {signatureWidgets.map((sigAnn) => {
           const [vx1, vy1, vx2, vy2] = viewport.convertToViewportRectangle(sigAnn.rect);
@@ -269,6 +317,8 @@ function NativeEditablePdfPage({
           const width = Math.max(24, Math.abs(vx2 - vx1));
           const height = Math.max(20, Math.abs(vy2 - vy1));
           const sigVal = fieldValues[sigAnn.fieldName];
+          const isSigRequired = requiredFieldNames?.has(sigAnn.fieldName);
+          const isSigMissing = isSigRequired && !(typeof sigVal === 'string' && sigVal.startsWith('data:image/'));
 
           return (
             <button
@@ -281,8 +331,17 @@ function NativeEditablePdfPage({
                 })
               }
               style={{ left, top, width, height }}
-              className="absolute z-20 flex items-center justify-center gap-1 border border-dashed border-brand-500/80 bg-blue-50/20 hover:bg-blue-50/50 text-xs font-medium text-brand-700 rounded-sm overflow-hidden"
+              className={`absolute z-20 flex items-center justify-center gap-1 border border-dashed rounded-sm overflow-visible text-xs font-medium ${
+                isSigMissing
+                  ? 'border-rose-500 bg-rose-50/35 hover:bg-rose-50/60 text-rose-700'
+                  : 'border-brand-500/80 bg-blue-50/20 hover:bg-blue-50/50 text-brand-700'
+              }`}
             >
+              {isSigMissing ? (
+                <span className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-rose-600 text-white text-[9px] font-bold flex items-center justify-center shadow-sm pointer-events-none">
+                  *
+                </span>
+              ) : null}
               {typeof sigVal === 'string' && sigVal.startsWith('data:image/') ? (
                 <img
                   src={sigVal}
@@ -397,6 +456,9 @@ export default function PdfInteractiveEditor({
   annotationsByPage,
   fieldObjects,
   fieldValues,
+  requiredFieldNames,
+  missingRequiredFieldNames,
+  focusedFieldName,
   onNativeFormChange,
   onOpenSignature,
   overlayElements,
@@ -491,6 +553,9 @@ export default function PdfInteractiveEditor({
                 pageAnnotations={annotationsByPage[pageNum] || []}
                 fieldObjects={fieldObjects}
                 fieldValues={fieldValues}
+                requiredFieldNames={requiredFieldNames}
+                missingRequiredFieldNames={missingRequiredFieldNames}
+                focusedFieldName={focusedFieldName}
                 onNativeFormChange={onNativeFormChange}
                 onOpenSignature={onOpenSignature}
                 overlayElements={overlayElements}
